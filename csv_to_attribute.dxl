@@ -1,0 +1,391 @@
+// =====================================================================
+//  csv_to_attribute.dxl
+//  CSV dosyasindaki degerleri DOORS modulundeki bir attribute'a yazar.
+//
+//  CSV formati (ilk satir baslik):
+//      ID;HLR Relation
+//      123;HLR-45
+//      124;"HLR-46, HLR-47"
+//
+//  - 1. kolon: obje ID'si (DOORS'taki "Absolute Number" ile eslesir).
+//    "123" de "PRJ-123" de olur; sondaki sayi alinir.
+//  - 2. kolon: yazilacak deger. Kolonun BASLIGI, doldurulacak
+//    attribute'un adidir. Yani baslik "HLR Relation" ise o attribute,
+//    "Verification Method" ise o attribute doldurulur.
+//  - Ayirici (; , veya TAB) baslik satirindan otomatik bulunur.
+//  - Excel'in tirnakli hucreleri ("a, b") ve hucre ici satir sonlari
+//    (Alt+Enter) desteklenir.
+//
+//  Kullanim:
+//   1. Excel'de dosyayi "CSV UTF-8" olarak kaydedin.
+//   2. Hedef modulu EXCLUSIVE EDIT modunda acin.
+//   3. Asagidaki AYARLAR bolumunu duzenleyin.
+//   4. Tools > Edit DXL ile calistirin.
+//   5. Once DRY_RUN = true ile deneyin, raporu kontrol edin,
+//      sonra DRY_RUN = false yapip tekrar calistirin ve modulu kaydedin.
+// =====================================================================
+
+// ============================ AYARLAR ================================
+string CSV_PATH       = "C:\\temp\\hlr_relation.csv"
+string ATTR_NAME      = ""                // Bossa CSV basligindaki 2. kolon adi kullanilir
+string ID_ATTR        = "Absolute Number" // Modulde eslestirme yapilacak attribute
+int    ID_COL         = 0                 // CSV'de ID kolonu (0 = ilk kolon)
+int    VALUE_COL      = 1                 // CSV'de deger kolonu (1 = ikinci kolon)
+bool   DRY_RUN        = true              // true: hicbir sey yazmaz, sadece rapor verir
+bool   OVERWRITE      = true              // false: dolu attribute'lara dokunmaz
+bool   CLEAR_IF_EMPTY = false             // true: CSV'deki bos deger attribute'u temizler
+bool   USE_UTF8       = true              // Excel "CSV UTF-8" ise true, "CSV (noktali virgul)" ise false
+// =====================================================================
+
+
+// ------------------------- Yardimci fonksiyonlar ---------------------
+
+bool isSpaceChar(char c) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+}
+
+string trimStr(string s) {
+    int st = 0
+    int en = length(s) - 1
+    while (st <= en && isSpaceChar(s[st])) st++
+    while (en >= st && isSpaceChar(s[en])) en--
+    if (st > en) return ""
+    return s[st:en]
+}
+
+// Satir sonundaki \r ve \n karakterlerini siler
+string chomp(string s) {
+    int en = length(s) - 1
+    while (en >= 0 && (s[en] == '\r' || s[en] == '\n')) en--
+    if (en < 0) return ""
+    return s[0:en]
+}
+
+// UTF-8 BOM'u (EF BB BF) satir basindan siler
+string stripBom(string s) {
+    if (length(s) >= 3) {
+        int c0 = intOf(s[0])
+        int c1 = intOf(s[1])
+        int c2 = intOf(s[2])
+        if (c0 < 0) c0 += 256
+        if (c1 < 0) c1 += 256
+        if (c2 < 0) c2 += 256
+        if (c0 == 239 && c1 == 187 && c2 == 191) {
+            if (length(s) == 3) return ""
+            return s[3:]
+        }
+    }
+    return s
+}
+
+int countQuotes(string s) {
+    int n = 0
+    int i
+    for (i = 0; i < length(s); i++) {
+        if (s[i] == '"') n++
+    }
+    return n
+}
+
+// Bir CSV kaydini okur. Tirnak icinde satir sonu varsa sonraki
+// satirlari da ekler. Dosya bittiyse false doner.
+bool readRecord(Stream s, string &rec) {
+    if (end of s) return false
+    string line
+    s >> line
+    Buffer b = create
+    b += chomp(line)
+    while ((countQuotes(tempStringOf(b)) % 2) == 1 && !(end of s)) {
+        s >> line
+        b += "\n"
+        b += chomp(line)
+    }
+    rec = stringOf(b)
+    delete b
+    return true
+}
+
+// Baslik satirina bakarak ayiriciyi bulur (; , TAB)
+char detectDelimiter(string header) {
+    int nSemi = 0
+    int nComma = 0
+    int nTab = 0
+    bool inQ = false
+    int i
+    char c
+    for (i = 0; i < length(header); i++) {
+        c = header[i]
+        if (c == '"') inQ = !inQ
+        else if (!inQ) {
+            if (c == ';') nSemi++
+            else if (c == ',') nComma++
+            else if (c == '\t') nTab++
+        }
+    }
+    if (nTab >= nSemi && nTab >= nComma && nTab > 0) return '\t'
+    if (nSemi >= nComma && nSemi > 0) return ';'
+    return ','
+}
+
+// Bir CSV kaydini kolonlara ayirir. Kolonlar fields Skip'ine
+// (0,1,2... anahtarlariyla) konur. Kolon sayisini doner.
+int parseRecord(string rec, char delim, Skip fields) {
+    Buffer b = create
+    int n = length(rec)
+    int i = 0
+    int col = 0
+    bool inQ = false
+    char c
+    while (i < n) {
+        c = rec[i]
+        if (inQ) {
+            if (c == '"') {
+                if (i + 1 < n && rec[i + 1] == '"') {
+                    b += '"'
+                    i++
+                } else {
+                    inQ = false
+                }
+            } else {
+                b += c
+            }
+        } else {
+            if (c == '"') {
+                inQ = true
+            } else if (c == delim) {
+                put(fields, col, stringOf(b))
+                col++
+                setempty(b)
+            } else {
+                b += c
+            }
+        }
+        i++
+    }
+    put(fields, col, stringOf(b))
+    col++
+    delete b
+    return col
+}
+
+string getField(Skip fields, int idx) {
+    string v = ""
+    if (find(fields, idx, v)) return v
+    return ""
+}
+
+// CSV'deki ID'yi modul anahtarina cevirir.
+// Absolute Number icin "PRJ-123", "123" veya "123.0" -> "123"
+Regexp reTrailingNum = regexp2 "([0-9]+)(\\.0+)?$"
+string normalizeId(string raw) {
+    string s = trimStr(raw)
+    if (ID_ATTR == "Absolute Number" && reTrailingNum s) {
+        return s[match 1]
+    }
+    return s
+}
+
+
+// ------------------------------ Kontroller ---------------------------
+
+Module m = current
+if (null m) {
+    ack "Acik bir modul yok. Hedef modulu acip script'i o modulden calistirin."
+    halt
+}
+if (!DRY_RUN && !isEdit(m)) {
+    ack "Modul EXCLUSIVE EDIT modunda acik degil.\nModulu duzenleme modunda acip tekrar deneyin."
+    halt
+}
+if (!canOpenFile(CSV_PATH, false)) {
+    ack "CSV dosyasi acilamadi:\n" CSV_PATH
+    halt
+}
+
+Stream inS
+if (USE_UTF8) {
+    inS = read(CSV_PATH, CP_UTF8)
+} else {
+    inS = read(CSV_PATH)
+}
+
+// Baslik satiri
+string header = ""
+bool gotHeader = false
+while (readRecord(inS, header)) {
+    header = stripBom(header)
+    if (trimStr(header) != "") {
+        gotHeader = true
+        break
+    }
+}
+if (!gotHeader) {
+    close inS
+    ack "CSV dosyasi bos."
+    halt
+}
+
+char delim = detectDelimiter(header)
+Skip hdr = create
+int hdrCols = parseRecord(header, delim, hdr)
+
+if (hdrCols <= VALUE_COL || hdrCols <= ID_COL) {
+    close inS
+    delete hdr
+    ack "CSV basliginda yeterli kolon yok. Ayiriciyi ve dosyayi kontrol edin.\nBaslik: " header
+    halt
+}
+
+if (trimStr(ATTR_NAME) == "") {
+    ATTR_NAME = trimStr(getField(hdr, VALUE_COL))
+}
+delete hdr
+
+if (ATTR_NAME == "") {
+    close inS
+    ack "Doldurulacak attribute adi bulunamadi (CSV basligi bos)."
+    halt
+}
+if (!(exists attribute ATTR_NAME)) {
+    close inS
+    ack "Modulde '" ATTR_NAME "' adinda bir attribute yok.\nCSV basligi ile attribute adi birebir ayni olmali (bosluk ve buyuk/kucuk harf dahil)."
+    halt
+}
+if (!(exists attribute ID_ATTR)) {
+    close inS
+    ack "Modulde '" ID_ATTR "' adinda bir attribute yok."
+    halt
+}
+
+
+// --------------------- Modul objelerini indeksle ---------------------
+
+Skip idx = createString
+Object o
+string key
+for o in entire m do {
+    if (isDeleted(o)) continue
+    key = trimStr(o.ID_ATTR "")
+    if (key != "") put(idx, key, o)
+}
+
+
+// ------------------------------ Isleme -------------------------------
+
+int nRows      = 0
+int nUpdated   = 0
+int nSame      = 0
+int nSkipped   = 0
+int nNotFound  = 0
+int nErrors    = 0
+int nBadRow    = 0
+
+Buffer notFound = create
+Buffer errors   = create
+Buffer badRows  = create
+
+string rec
+string rawId
+string val
+string cur
+string err
+int nCols
+
+while (readRecord(inS, rec)) {
+    if (trimStr(rec) == "") continue
+    nRows++
+
+    Skip fields = create
+    nCols = parseRecord(rec, delim, fields)
+    rawId = getField(fields, ID_COL)
+    val   = trimStr(getField(fields, VALUE_COL))
+    delete fields
+
+    key = normalizeId(rawId)
+    if (key == "") {
+        nBadRow++
+        badRows += "  satir " nRows ": " rec "\n"
+        continue
+    }
+
+    if (!find(idx, key, o)) {
+        nNotFound++
+        notFound += "  " rawId "\n"
+        continue
+    }
+
+    if (val == "" && !CLEAR_IF_EMPTY) {
+        nSkipped++
+        continue
+    }
+
+    cur = o.ATTR_NAME ""
+    if (cur == val) {
+        nSame++
+        continue
+    }
+    if (!OVERWRITE && cur != "") {
+        nSkipped++
+        continue
+    }
+
+    if (DRY_RUN) {
+        nUpdated++
+        continue
+    }
+
+    noError()
+    o.ATTR_NAME = val
+    err = lastError()
+    if (!null err) {
+        nErrors++
+        errors += "  " key ": " err "\n"
+    } else {
+        nUpdated++
+    }
+}
+
+close inS
+delete idx
+
+
+// ------------------------------- Rapor --------------------------------
+
+string delimName = (delim == ';') ? "noktali virgul" : ((delim == ',') ? "virgul" : "TAB")
+string mode = DRY_RUN ? "DENEME (DRY RUN) - hicbir sey yazilmadi" : "GERCEK CALISMA"
+
+print "=============================================\n"
+print "CSV -> DOORS attribute aktarimi\n"
+print "Mod          : " mode "\n"
+print "Dosya        : " CSV_PATH "\n"
+print "Ayirici      : " delimName "\n"
+print "Attribute    : " ATTR_NAME "\n"
+print "Eslestirme   : " ID_ATTR "\n"
+print "---------------------------------------------\n"
+print "Okunan satir           : " nRows "\n"
+print (DRY_RUN ? "Guncellenecek          : " : "Guncellenen            : ") nUpdated "\n"
+print "Zaten ayni             : " nSame "\n"
+print "Atlanan (bos/dolu)     : " nSkipped "\n"
+print "Modulde bulunamayan ID : " nNotFound "\n"
+print "Gecersiz satir         : " nBadRow "\n"
+print "Yazma hatasi           : " nErrors "\n"
+
+if (nNotFound > 0) print "\nBulunamayan ID'ler:\n" tempStringOf(notFound)
+if (nBadRow > 0)   print "\nGecersiz satirlar:\n" tempStringOf(badRows)
+if (nErrors > 0)   print "\nHatalar:\n" tempStringOf(errors)
+
+delete notFound
+delete errors
+delete badRows
+
+if (!DRY_RUN) refresh m
+
+string summary = mode "\n\n" \
+                 "Attribute: " ATTR_NAME "\n" \
+                 (DRY_RUN ? "Guncellenecek: " : "Guncellenen: ") nUpdated "\n" \
+                 "Zaten ayni: " nSame "\n" \
+                 "Bulunamayan ID: " nNotFound "\n" \
+                 "Hata: " nErrors "\n\n" \
+                 "Ayrintilar DXL penceresinin cikti bolumunde."
+if (!DRY_RUN && nUpdated > 0) summary = summary "\n\nDegisiklikleri kalici yapmak icin modulu KAYDEDIN."
+infoBox summary
