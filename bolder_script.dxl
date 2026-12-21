@@ -1,0 +1,409 @@
+// Bold_Uppercase_Keyword.dxl
+//
+// Makes every occurrence of a keyword in a chosen attribute of the
+// current DOORS module BOLD and UPPERCASE  (e.g. shall -> {\b SHALL}).
+//
+// How to use
+//   1. Open the formal module in Exclusive Edit (or Shared Edit).
+//   2. Optional: apply a filter - only displayed objects are processed.
+//   3. In the module window: Tools > Edit DXL > Load this file > Run.
+//   4. Enter the attribute name and the keyword, click "Run".
+//   5. Changes are NOT saved automatically: review them, then File > Save.
+//      (Closing the module without saving discards everything.)
+//
+// Notes
+//   - Matching is case-insensitive: shall / Shall / SHALL all become SHALL.
+//   - Existing formatting, tables and OLE objects are kept; font tables,
+//     pictures, embedded objects and field codes are not touched.
+//   - The keyword must be plain ASCII (no Turkish-specific letters),
+//     because those are stored as escape codes inside rich text.
+//   - A keyword split by formatting (e.g. half of it italic) is not found.
+//   - Running the script twice does not wrap the keyword twice.
+//   - Test on a copy of the module first.
+
+pragma runLim, 0
+
+// ------------------------------------------------------------------
+// Character helpers (ASCII)
+// ------------------------------------------------------------------
+bool isLetterC(char c) {
+    int v = intOf(c)
+    return ((v >= 65 && v <= 90) || (v >= 97 && v <= 122))
+}
+
+bool isDigitC(char c) {
+    int v = intOf(c)
+    return (v >= 48 && v <= 57)
+}
+
+bool isWordC(char c) {
+    return (isLetterC(c) || isDigitC(c) || c == '_')
+}
+
+char lowerC(char c) {
+    int v = intOf(c)
+    if (v >= 65 && v <= 90) {
+        return charOf(v + 32)
+    }
+    return c
+}
+
+char upperC(char c) {
+    int v = intOf(c)
+    if (v >= 97 && v <= 122) {
+        return charOf(v - 32)
+    }
+    return c
+}
+
+// ------------------------------------------------------------------
+// RTF helpers
+// ------------------------------------------------------------------
+
+// Does the visible text at position idx continue a word?
+// (letter / digit / _ or an escaped non-ASCII letter such as \'fc or \u305)
+bool wordAt(string s, int idx, int n) {
+    if (idx < 0 || idx >= n) {
+        return false
+    }
+    char c = s[idx]
+    if (isWordC(c)) {
+        return true
+    }
+    if (c == '\\' && idx + 1 < n) {
+        char d = s[idx + 1]
+        if (d == '\'') {
+            return true
+        }
+        if (d == 'u' && idx + 2 < n) {
+            char e = s[idx + 2]
+            if (isDigitC(e) || e == '-') {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Case-insensitive comparison of the keyword at position i
+bool matchAt(string s, int i, int n, string keyLow, int kLen) {
+    if (i + kLen > n) {
+        return false
+    }
+    int k
+    for (k = 0; k < kLen; k++) {
+        if (lowerC(s[i + k]) != keyLow[k]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Is this match already wrapped as {\b KEYWORD} ?
+bool alreadyBold(string s, int i, int kLen, int n) {
+    if (i < 4 || i + kLen >= n) {
+        return false
+    }
+    return (s[i - 4] == '{' && s[i - 3] == '\\' && s[i - 2] == 'b' &&
+            s[i - 1] == ' ' && s[i + kLen] == '}')
+}
+
+// Index of the '}' that closes the group opened at position i
+int groupEnd(string s, int i, int n) {
+    int depth = 0
+    int j = i
+    char c
+    while (j < n) {
+        c = s[j]
+        if (c == '\\') {
+            j = j + 2
+            continue
+        }
+        if (c == '{') {
+            depth++
+        } else if (c == '}') {
+            depth--
+            if (depth == 0) {
+                return j
+            }
+        }
+        j++
+    }
+    return n - 1
+}
+
+// Groups that hold no visible text (font table, pictures, OLE data, ...)
+bool isSkipGroup(string s, int i, int n, Buffer wb) {
+    if (i + 2 >= n || s[i + 1] != '\\') {
+        return false
+    }
+    if (s[i + 2] == '*') {
+        return true                     // {\* ...} ignorable destination
+    }
+    setempty(wb)
+    int j = i + 2
+    while (j < n && isLetterC(s[j])) {
+        wb += s[j]
+        j++
+    }
+    string w = stringOf(wb)
+    return (w == "fonttbl" || w == "colortbl" || w == "stylesheet" ||
+            w == "info" || w == "pict" || w == "object" || w == "objdata" ||
+            w == "listtable" || w == "listoverridetable" || w == "rsidtbl" ||
+            w == "fldinst" || w == "themedata" || w == "latentstyles" ||
+            w == "colorschememapping" || w == "datastore")
+}
+
+// ------------------------------------------------------------------
+// Core: rewrite one rich text value
+// ------------------------------------------------------------------
+string processRtf(string s, string keyLow, int kLen, bool wholeWord, int &count) {
+    Buffer out = create
+    Buffer wb  = create
+    int  n = length(s)
+    int  i = 0
+    int  j = 0
+    int  e = 0
+    char c
+    char d
+    char u
+    string w = ""
+    bool prevWord = false
+    bool changed  = false
+    count = 0
+
+    while (i < n) {
+        c = s[i]
+
+        // Group start: copy text-free groups unchanged
+        if (c == '{') {
+            if (isSkipGroup(s, i, n, wb)) {
+                e = groupEnd(s, i, n)
+                for (j = i; j <= e; j++) {
+                    out += s[j]
+                }
+                i = e + 1
+            } else {
+                out += c
+                i++
+            }
+            continue
+        }
+
+        if (c == '}') {
+            out += c
+            i++
+            continue
+        }
+
+        // Control words and control symbols
+        if (c == '\\') {
+            if (i + 1 >= n) {
+                out += c
+                i++
+                continue
+            }
+            d = s[i + 1]
+
+            // \'hh : encoded non-ASCII character
+            if (d == '\'') {
+                for (j = i; j < i + 4 && j < n; j++) {
+                    out += s[j]
+                }
+                i = i + 4
+                prevWord = true
+                continue
+            }
+
+            // control symbol: \\  \{  \}  \~  \-  ...
+            if (!isLetterC(d)) {
+                out += c
+                out += d
+                i = i + 2
+                if (d != '-') {
+                    prevWord = false
+                }
+                continue
+            }
+
+            // control word: \name[-digits][space]
+            setempty(wb)
+            out += c
+            i++
+            while (i < n && isLetterC(s[i])) {
+                out += s[i]
+                wb += s[i]
+                i++
+            }
+            if (i < n && s[i] == '-') {
+                out += s[i]
+                i++
+            }
+            while (i < n && isDigitC(s[i])) {
+                out += s[i]
+                i++
+            }
+            if (i < n && s[i] == ' ') {
+                out += s[i]
+                i++
+            }
+
+            w = stringOf(wb)
+            if (w == "u") {
+                // \uN is followed by one fallback character
+                if (i < n && s[i] != '\\' && s[i] != '{' && s[i] != '}') {
+                    out += s[i]
+                    i++
+                }
+                prevWord = true
+            } else if (w == "par" || w == "line" || w == "tab" || w == "cell" ||
+                       w == "row" || w == "page" || w == "sect") {
+                prevWord = false
+            }
+            continue
+        }
+
+        // Line breaks in the RTF source are not visible text
+        if (c == '\n' || c == '\r') {
+            out += c
+            i++
+            continue
+        }
+
+        // Visible text: try to match the keyword here
+        if ((!wholeWord || !prevWord) && matchAt(s, i, n, keyLow, kLen) &&
+            (!wholeWord || !wordAt(s, i + kLen, n))) {
+
+            if (alreadyBold(s, i, kLen, n)) {
+                changed = false
+                for (j = i; j < i + kLen; j++) {
+                    u = upperC(s[j])
+                    if (u != s[j]) {
+                        changed = true
+                    }
+                    out += u
+                }
+                if (changed) {
+                    count++
+                }
+            } else {
+                out += "{\\b "
+                for (j = i; j < i + kLen; j++) {
+                    out += upperC(s[j])
+                }
+                out += "}"
+                count++
+            }
+            i = i + kLen
+            prevWord = true
+            continue
+        }
+
+        out += c
+        prevWord = isWordC(c)
+        i++
+    }
+
+    string result = stringOf(out)
+    delete out
+    delete wb
+    return result
+}
+
+// ------------------------------------------------------------------
+// Dialog
+// ------------------------------------------------------------------
+DB  dlg
+DBE dbeAttr
+DBE dbeKey
+DBE dbeWhole
+
+void runCb(DB db) {
+    Module m = current
+    if (null m) {
+        ack "Please open a formal module first."
+        return
+    }
+    if (!isEdit(m)) {
+        ack "Please open the module in edit mode (Exclusive or Shared Edit) first."
+        return
+    }
+
+    string attrName = get(dbeAttr)
+    string key      = get(dbeKey)
+    bool   whole    = get(dbeWhole)
+
+    int kLen = length(key)
+    if (kLen == 0) {
+        ack "Please enter a keyword."
+        return
+    }
+
+    int k
+    int v
+    for (k = 0; k < kLen; k++) {
+        v = intOf(key[k])
+        if (v < 32 || v > 126 || key[k] == '\\' || key[k] == '{' || key[k] == '}') {
+            ack "The keyword may only contain plain ASCII characters (no Turkish-specific letters, no \\ { })."
+            return
+        }
+    }
+
+    AttrDef ad = find(m, attrName)
+    if (null ad || !ad.object) {
+        ack("Object attribute not found: " attrName)
+        return
+    }
+    AttrType at = ad.type
+    if (at.type != attrText && at.type != attrString) {
+        ack("Attribute '" attrName "' must be of type Text or String.")
+        return
+    }
+
+    string keyLow = lower(key)
+    Object o
+    string plain  = ""
+    string oldRtf = ""
+    string newRtf = ""
+    int off      = 0
+    int len      = 0
+    int cnt      = 0
+    int objCount = 0
+    int total    = 0
+    int locked   = 0
+
+    for o in m do {
+        // quick check on plain text before touching the rich text
+        plain = o.attrName
+        if (!findPlainText(plain, key, off, len, false)) {
+            continue
+        }
+        if (!canModify(o.attrName)) {
+            locked++
+            continue
+        }
+        oldRtf = richTextWithOle(o.attrName)
+        newRtf = processRtf(oldRtf, keyLow, kLen, whole, cnt)
+        if (cnt > 0) {
+            o.attrName = richText(newRtf)
+            objCount++
+            total = total + cnt
+        }
+    }
+
+    refresh m
+
+    string msg = "" total " occurrence(s) updated in " objCount " object(s)."
+    if (locked > 0) {
+        msg = msg "\n" locked " object(s) skipped (locked / no write access)."
+    }
+    msg = msg "\n\nChanges are NOT saved yet: review them, then File > Save."
+    infoBox(msg)
+}
+
+dlg      = create("Keyword: Bold + UPPERCASE", styleCentered)
+dbeAttr  = field(dlg, "Attribute:", "Object Text", 30)
+dbeKey   = field(dlg, "Keyword:", "", 30)
+dbeWhole = toggle(dlg, "Whole word only", true)
+apply(dlg, "Run", runCb)
+show dlg
